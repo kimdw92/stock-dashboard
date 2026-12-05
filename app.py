@@ -33,6 +33,7 @@ _SCREENER_CFG_KEYS: list[str] = [
     "screener_1m_rs_pct_min",
     "screener_rs_pct_filter_mode",
     "screener_slope_chk",
+    "screener_eps_positive_only",
     "screener_phase_filter",
     "screener_ma_stack_filter",
     "screener_price_ma_filter",
@@ -41,11 +42,23 @@ _SCREENER_CFG_KEYS: list[str] = [
     "screener_etf_only",
     "screener_price_min",
     "screener_adv_min",
+    "screener_avg_vol_min",
     "screener_mktcap_min",
     "screener_atr_pct_min",
     "screener_atr_multiple_max",
     "screener_ind_rank_max",
     "screener_sort_by",
+    "egap_min_gap_pct",
+    "egap_max_days_ago",
+    "egap_min_vol_ratio",
+    "egap_intact_only",
+    "egap_eps_filter",
+    "egap_rs_pct_min",
+    "egap_price_min",
+    "egap_adv_min",
+    "egap_mktcap_min",
+    "egap_atr_mult_max",
+    "egap_sort_by",
 ]
 
 
@@ -191,6 +204,30 @@ def load_screener() -> pd.DataFrame:
     except Exception as e:
         st.error(f"stock_screener.parquet 로드 실패: {e}")
         st.stop()
+
+
+@st.cache_data
+def load_earnings_gap_screener() -> pd.DataFrame:
+    path = OUTPUT_DIR / "earnings_gap_screener.parquet"
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_parquet(path)
+        for col in ("earnings_date", "reaction_date"):
+            if col in df.columns:
+                df[col] = pd.to_datetime(df[col])
+        if "sector" not in df.columns:
+            s_path = INTERMEDIATE_DIR / "sector_info.parquet"
+            if s_path.exists():
+                try:
+                    s_info = pd.read_parquet(s_path)
+                    if "sector" in s_info.columns:
+                        df["sector"] = df["ticker"].map(s_info["sector"])
+                except Exception:
+                    pass
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 
 @st.cache_data
@@ -1534,6 +1571,130 @@ def _fifo_match_trades(
     closed_df = pd.DataFrame(closed, columns=_CLOSED_TRADE_COLS)
     open_df = pd.DataFrame(open_rows, columns=_OPEN_POSITION_COLS)
     return closed_df, open_df
+
+
+@st.cache_data(show_spinner=False)
+def _match_position_campaigns(trade_history: pd.DataFrame) -> pd.DataFrame:
+    """
+    체결 내역을 종목별 포지션 라운드트립(캠페인) 단위로 집계.
+
+    최초 매수(수량 0->양수)부터 전량 청산(수량->0)까지를 1건의 포지션 캠페인으로 묶는다.
+    분할 매수(Scale-in)와 분할 매도(Scale-out)가 하나의 포지션으로 통합 집계된다.
+
+    Returns:
+        DataFrame (_CLOSED_TRADE_COLS 스키마 준수)
+    """
+    if trade_history.empty or "side" not in trade_history.columns:
+        return pd.DataFrame(columns=_CLOSED_TRADE_COLS)
+
+    df = trade_history.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    for col in ["qty", "price_usd", "amount_usd", "commission_usd", "tax_usd"]:
+        if col not in df.columns:
+            df[col] = 0.0
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    df["_side_rank"] = (df["side"] == "SELL").astype(int)
+    df = df.sort_values(["ticker", "date", "_side_rank"], kind="stable")
+
+    campaigns: list[dict] = []
+
+    for ticker, group in df.groupby("ticker", sort=False):
+        pos = 0.0
+        buys: list[dict] = []
+        sells: list[dict] = []
+        campaign_start: pd.Timestamp | None = None
+
+        for _, row in group.iterrows():
+            qty = float(row["qty"])
+            if qty <= 0:
+                continue
+            fees = float(row["commission_usd"]) + float(row["tax_usd"])
+            price = float(row["price_usd"])
+            side = row["side"]
+            date = row["date"]
+
+            if side == "BUY":
+                if pos <= 1e-9:
+                    campaign_start = date
+                    buys = []
+                    sells = []
+                pos += qty
+                buys.append({
+                    "qty": qty,
+                    "price": price,
+                    "fees": fees,
+                    "date": date,
+                    "amount": price * qty + fees,
+                })
+            elif side == "SELL":
+                if pos <= 1e-9:
+                    continue
+                matched_qty = min(pos, qty)
+                pos -= matched_qty
+                fee_share = fees * (matched_qty / qty) if qty else 0.0
+                sells.append({
+                    "qty": matched_qty,
+                    "price": price,
+                    "fees": fee_share,
+                    "date": date,
+                    "amount": price * matched_qty - fee_share,
+                })
+
+                if pos <= 1e-9 and buys:
+                    total_buy_qty = sum(b["qty"] for b in buys)
+                    total_buy_cost = sum(b["amount"] for b in buys)
+                    total_sell_qty = sum(s["qty"] for s in sells)
+                    total_sell_amt = sum(s["amount"] for s in sells)
+                    total_fees = sum(b["fees"] for b in buys) + sum(s["fees"] for s in sells)
+                    pnl_usd = total_sell_amt - total_buy_cost
+                    pnl_pct = (pnl_usd / total_buy_cost * 100) if total_buy_cost else 0.0
+
+                    campaigns.append({
+                        "ticker":          ticker,
+                        "open_date":       campaign_start,
+                        "close_date":      date,
+                        "holding_days":    int((date - campaign_start).days),
+                        "qty":             total_sell_qty,
+                        "entry_price_usd": (total_buy_cost / total_buy_qty) if total_buy_qty else 0.0,
+                        "exit_price_usd":  (total_sell_amt / total_sell_qty) if total_sell_qty else 0.0,
+                        "pnl_usd":         pnl_usd,
+                        "pnl_pct":         pnl_pct,
+                        "fees_usd":        total_fees,
+                    })
+                    buys = []
+                    sells = []
+                    campaign_start = None
+
+    return pd.DataFrame(campaigns, columns=_CLOSED_TRADE_COLS)
+
+
+@st.cache_data(show_spinner=False)
+def _assign_campaign_cycles(trade_history: pd.DataFrame) -> pd.DataFrame:
+    """체결 내역에 종목별 포지션 회차(cycle_num)를 부여한다."""
+    if trade_history.empty or "side" not in trade_history.columns:
+        return trade_history.copy()
+    out = trade_history.copy()
+    out["date"] = pd.to_datetime(out["date"])
+    out["_side_rank"] = (out["side"] == "SELL").astype(int)
+    out = out.sort_values(["ticker", "date", "_side_rank"], kind="stable")
+    out["cycle_num"] = 1
+
+    for ticker, group in out.groupby("ticker", sort=False):
+        pos = 0.0
+        cycle = 1
+        for idx, row in group.iterrows():
+            side = row["side"]
+            qty = float(row.get("qty", 0.0))
+            out.loc[idx, "cycle_num"] = cycle
+            if side == "BUY":
+                pos += qty
+            elif side == "SELL":
+                pos = max(0.0, pos - qty)
+                if pos <= 1e-9:
+                    cycle += 1
+    out.drop(columns=["_side_rank"], errors="ignore", inplace=True)
+    return out
 
 
 @st.cache_data(show_spinner=False)
@@ -2888,7 +3049,10 @@ def _show_theme_tab(theme_summary: pd.DataFrame, rs_full: pd.DataFrame) -> None:
                 st.info("RS Line 데이터가 없습니다.")
 
 
-def _render_screener_distribution_charts(filtered: pd.DataFrame) -> None:
+def _render_screener_distribution_charts(
+    filtered: pd.DataFrame,
+    key_prefix: str = "screener",
+) -> None:
     """종목 스크리너 필터링 결과의 Sector 및 Industry 비중 통계 차트 (도넛/바 차트 및 계층 트리맵)."""
     if filtered.empty:
         return
@@ -2907,7 +3071,7 @@ def _render_screener_distribution_charts(filtered: pd.DataFrame) -> None:
                 options=metric_options,
                 index=0,
                 horizontal=True,
-                key="screener_dist_metric",
+                key=f"{key_prefix}_dist_metric",
             )
         use_mktcap = (metric_choice == "시가총액 (Market Cap)")
 
@@ -2917,7 +3081,7 @@ def _render_screener_distribution_charts(filtered: pd.DataFrame) -> None:
                 options=["도넛 & 가로 막대 차트", "계층 트리맵 (Treemap)"],
                 index=0,
                 horizontal=True,
-                key="screener_dist_view_mode",
+                key=f"{key_prefix}_dist_view_mode",
             )
 
         with c_opt3:
@@ -2926,7 +3090,7 @@ def _render_screener_distribution_charts(filtered: pd.DataFrame) -> None:
                     "상위 산업 표시 개수",
                     options=[10, 15, 20, 30],
                     index=1,
-                    key="screener_dist_top_n",
+                    key=f"{key_prefix}_dist_top_n",
                 )
             else:
                 top_n = 15
@@ -3110,11 +3274,347 @@ def _render_screener_distribution_charts(filtered: pd.DataFrame) -> None:
             st.plotly_chart(fig_tree, width='stretch')
 
 
+def _render_ticker_copy_expander(filtered: pd.DataFrame, key_prefix: str = "screener") -> None:
+    """스크리너 필터링 결과에서 티커 목록을 복사할 수 있는 expander를 렌더링합니다."""
+    if "ticker" not in filtered.columns or filtered.empty:
+        return
+
+    all_tickers = filtered["ticker"].dropna().astype(str).str.strip()
+    all_tickers = all_tickers[all_tickers != ""].drop_duplicates().tolist()
+
+    with st.expander(f"📋 티커 목록 복사 (총 {len(all_tickers):,}개)"):
+        has_ind = "industry" in filtered.columns
+        if has_ind:
+            c_sep, c_ind = st.columns([4, 6])
+        else:
+            c_sep = st.container()
+
+        with c_sep:
+            sep_label = st.radio(
+                "구분자",
+                options=["쉼표 (NVDA, TSLA)", "공백 (NVDA TSLA)", "줄바꿈"],
+                index=0,
+                horizontal=True,
+                key=f"{key_prefix}_copy_sep",
+            )
+
+        selected_industries = []
+        ind_key = f"{key_prefix}_copy_industry"
+        if has_ind:
+            with c_ind:
+                ind_series = filtered["industry"].fillna("(미분류)").astype(str).str.strip()
+                ind_series = ind_series.replace("", "(미분류)")
+                ind_counts = ind_series.value_counts()
+                ind_options = list(ind_counts.index)
+
+                # session_state에 저장된 선택값 중 현재 options에 없는 항목 정리 (필터 변경 시 예외 방지)
+                if ind_key in st.session_state:
+                    valid_vals = [v for v in st.session_state[ind_key] if v in ind_options]
+                    if len(valid_vals) != len(st.session_state[ind_key]):
+                        st.session_state[ind_key] = valid_vals
+
+                selected_industries = st.multiselect(
+                    "복사할 업종 선택 (미선택 시 전체 복사)",
+                    options=ind_options,
+                    default=[],
+                    format_func=lambda x: f"{x} ({ind_counts.get(x, 0)})",
+                    placeholder="특정 업종만 선택하여 복사...",
+                    key=ind_key,
+                )
+
+        copy_df = filtered
+        if selected_industries and has_ind:
+            ind_series = filtered["industry"].fillna("(미분류)").astype(str).str.strip().replace("", "(미분류)")
+            copy_df = copy_df[ind_series.isin(selected_industries)]
+
+        tickers = copy_df["ticker"].dropna().astype(str).str.strip()
+        tickers = tickers[tickers != ""].drop_duplicates().tolist()
+
+        sep = {"쉼표 (NVDA, TSLA)": ", ", "공백 (NVDA TSLA)": " "}.get(sep_label, "\n")
+
+        if selected_industries:
+            st.caption(f"선택한 업종 종목: **{len(tickers):,}개** / 전체 {len(all_tickers):,}개")
+        else:
+            st.caption(f"전체 복사 대상: **{len(tickers):,}개**")
+
+        if tickers:
+            st.code(sep.join(tickers), language=None, wrap_lines=True)
+        else:
+            st.info("선택한 업종에 해당하는 종목이 없습니다.")
+
+
+def _render_earnings_gap_screener(
+    earnings_gap_df: pd.DataFrame,
+    screener: pd.DataFrame,
+) -> None:
+    """최근 분기 실적 발표 후 진성 갭(Low(t) / High(t-1) - 1) 기반 Earnings Gap-Up 스크리너."""
+    st.caption(
+        "최근 분기 실적 발표 반응일 기준 **진성 갭 (True Gap = (반응일 저가 ÷ 전일 고가 - 1) × 100%)**을 스크리닝합니다."
+    )
+
+    if earnings_gap_df is None or earnings_gap_df.empty:
+        st.info(
+            "Earnings Gap-Up 데이터가 아직 없습니다.\n"
+            "1) `python data_downloader.py` (또는 파이프라인)로 실적 캘린더를 수집하고\n"
+            "2) `python rs_engine.py`를 실행해 `output/earnings_gap_screener.parquet`를 생성하세요."
+        )
+        return
+
+    df = earnings_gap_df.copy()
+
+    # 업종 순위 보강 (기존 screener와 동일한 업종 순위 기준 적용)
+    if "industry" in df.columns and not screener.empty and "industry" in screener.columns:
+        _ind_summary = _build_industry_summary(screener)
+        if not _ind_summary.empty:
+            _ind_rank_map = _ind_summary.set_index("industry")["rs_rank"].to_dict()
+            df["ind_rs_rank"] = df["industry"].map(_ind_rank_map)
+
+    # ── 필터 컨트롤 행 1: 실적 갭 핵심 조건 ──────────────────────────────────
+    c1, c2, c3, c4, c5 = st.columns([2.0, 2.0, 2.0, 2.2, 1.8])
+    with c1:
+        min_gap_pct = st.number_input(
+            "최소 진성 갭 (%)",
+            min_value=-50.0, max_value=500.0, value=5.0, step=1.0,
+            key="egap_min_gap_pct",
+            help="True Gap = (반응일 Low ÷ 전일 High - 1) × 100%",
+        )
+    with c2:
+        max_days_ago = st.number_input(
+            "실적 경과일 상한 (거래일, 0=전체)",
+            min_value=0, max_value=120, value=63, step=5,
+            key="egap_max_days_ago",
+            help="실적 반응일로부터 경과한 거래일 수 상한 (예: 21=약 1개월, 63=약 1분기, 0=제한 없음)",
+        )
+    with c3:
+        min_vol_ratio = st.number_input(
+            "반응일 거래량 배수 최솟값 (x)",
+            min_value=0.0, value=1.5, step=0.5,
+            key="egap_min_vol_ratio",
+            help="반응일 거래량 ÷ 직전 50일 평균 거래량. 0이면 필터 미적용.",
+        )
+    with c4:
+        eps_options = ["전체", "Beat (> 0%)", "강한 Beat (>= 10%)", "Miss (< 0%)"]
+        saved_eps = st.session_state.get("egap_eps_filter", "전체")
+        eps_idx = eps_options.index(saved_eps) if saved_eps in eps_options else 0
+        eps_filter = st.selectbox(
+            "EPS 서프라이즈",
+            options=eps_options,
+            index=eps_idx,
+            key="egap_eps_filter",
+        )
+    with c5:
+        st.write("")
+        intact_only = st.checkbox(
+            "갭 미메움 종목만",
+            value=False,
+            key="egap_intact_only",
+            help="실적 반응일 이후 현재까지 일봉 저가가 전일 고가(갭 하단) 아래로 내려가지 않은 종목만 표시",
+        )
+
+    # ── 필터 컨트롤 행 2: RS / 유동성 / 가격 / 이격도 / 검색 ─────────────────
+    g1, g2, g3, g4, g5, g6 = st.columns([2.2, 1.5, 1.7, 1.5, 1.6, 1.5])
+    with g1:
+        rs_pct_min = st.slider(
+            "RS 백분위 최솟값",
+            min_value=0, max_value=99, value=0,
+            key="egap_rs_pct_min",
+        )
+    with g2:
+        price_min = st.number_input(
+            "Price 최솟값 ($)",
+            min_value=0.0, value=5.0, step=1.0,
+            key="egap_price_min",
+        )
+    with g3:
+        adv_min_m = st.number_input(
+            "Avg DV 최솟값 (M$)",
+            min_value=0.0, value=5.0, step=1.0,
+            key="egap_adv_min",
+        )
+    with g4:
+        mktcap_min_b = st.number_input(
+            "시총 최솟값 (B$)",
+            min_value=0.0, value=0.0, step=0.5,
+            key="egap_mktcap_min",
+        )
+    with g5:
+        atr_mult_max = st.number_input(
+            "50일선 이격도 상한(ATR)",
+            min_value=0.0, value=0.0, step=0.5,
+            key="egap_atr_mult_max",
+            help="50일선으로부터 ATR 몇 배 이내 종목만 표시. 0이면 필터 미적용.",
+        )
+    with g6:
+        ticker_search = st.text_input(
+            "티커 검색",
+            placeholder="예: NVDA",
+            key="egap_ticker_search",
+        )
+
+    # ── 정렬 기준 + 설정 저장 ────────────────────────────────────────────────
+    s_col1, _, s_col3 = st.columns([3, 5, 2])
+    with s_col1:
+        egap_sort_options = {
+            "진성 갭 % 높은순":      "true_gap_pct",
+            "최근 실적 반응일순":     "days_since_gap",
+            "거래량 배수 높은순":     "reaction_vol_ratio",
+            "RS 백분위 높은순":       "rs_percentile",
+            "갭 이후 수익률 높은순":  "post_gap_return_pct",
+            "EPS 서프라이즈 높은순":  "eps_surprise_pct",
+        }
+        saved_sort = st.session_state.get("egap_sort_by", "진성 갭 % 높은순")
+        sort_idx = list(egap_sort_options.keys()).index(saved_sort) if saved_sort in egap_sort_options else 0
+        sort_label = st.selectbox(
+            "정렬 기준",
+            options=list(egap_sort_options.keys()),
+            index=sort_idx,
+            key="egap_sort_by",
+        )
+        sort_col = egap_sort_options[sort_label]
+    with s_col3:
+        st.write("")
+        if st.button("💾 기본값 저장", key="egap_save_btn", width='stretch'):
+            _save_screener_config()
+            st.toast("필터 기본값이 저장되었습니다.", icon="✅")
+
+    # ── 필터 적용 ─────────────────────────────────────────────────────────────
+    filtered = df.copy()
+    filtered = filtered[filtered["true_gap_pct"].fillna(-999) >= min_gap_pct]
+    if max_days_ago > 0 and "days_since_gap" in filtered.columns:
+        filtered = filtered[filtered["days_since_gap"].fillna(9999) <= max_days_ago]
+    if min_vol_ratio > 0 and "reaction_vol_ratio" in filtered.columns:
+        filtered = filtered[filtered["reaction_vol_ratio"].fillna(0) >= min_vol_ratio]
+    if intact_only and "gap_intact" in filtered.columns:
+        filtered = filtered[filtered["gap_intact"] == True]
+    if eps_filter == "Beat (> 0%)" and "eps_surprise_pct" in filtered.columns:
+        filtered = filtered[filtered["eps_surprise_pct"] > 0]
+    elif eps_filter == "강한 Beat (>= 10%)" and "eps_surprise_pct" in filtered.columns:
+        filtered = filtered[filtered["eps_surprise_pct"] >= 10]
+    elif eps_filter == "Miss (< 0%)" and "eps_surprise_pct" in filtered.columns:
+        filtered = filtered[filtered["eps_surprise_pct"] < 0]
+
+    if rs_pct_min > 0 and "rs_percentile" in filtered.columns:
+        filtered = filtered[filtered["rs_percentile"].fillna(0) >= rs_pct_min]
+    if price_min > 0 and "latest_price" in filtered.columns:
+        filtered = filtered[filtered["latest_price"].fillna(0) >= price_min]
+    if adv_min_m > 0 and "avg_dollar_volume" in filtered.columns:
+        filtered = filtered[filtered["avg_dollar_volume"].fillna(0) >= adv_min_m * 1_000_000]
+    if mktcap_min_b > 0 and "market_cap" in filtered.columns:
+        filtered = filtered[filtered["market_cap"].fillna(0) >= mktcap_min_b * 1e9]
+    if atr_mult_max > 0 and "atr_multiple" in filtered.columns:
+        filtered = filtered[filtered["atr_multiple"].fillna(0) <= atr_mult_max]
+    if ticker_search.strip():
+        filtered = filtered[filtered["ticker"].str.contains(ticker_search.strip().upper(), na=False)]
+
+    # ── 정렬 ──────────────────────────────────────────────────────────────────
+    sort_target = sort_col if sort_col in filtered.columns else "true_gap_pct"
+    is_ascending = (sort_target == "days_since_gap")
+    filtered = filtered.sort_values(sort_target, ascending=is_ascending, na_position="last").reset_index(drop=True)
+
+    if "avg_dollar_volume" in filtered.columns:
+        filtered["adv_m"] = filtered["avg_dollar_volume"] / 1_000_000
+    if "market_cap" in filtered.columns:
+        filtered["mktcap_b"] = filtered["market_cap"] / 1e9
+
+    # ── 요약 메트릭 ───────────────────────────────────────────────────────────
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("포착 종목 수", f"{len(filtered):,}개", f"실적 수집 {len(df):,}개 중")
+    avg_gap = filtered["true_gap_pct"].mean() if not filtered.empty else 0.0
+    m2.metric("평균 진성 갭", f"{avg_gap:+.2f}%" if not filtered.empty else "-")
+    intact_pct = (filtered["gap_intact"].mean() * 100) if (not filtered.empty and "gap_intact" in filtered.columns) else 0.0
+    m3.metric("갭 미메움 비율", f"{intact_pct:.1f}%" if not filtered.empty else "-")
+    avg_vr = filtered["reaction_vol_ratio"].median() if (not filtered.empty and filtered["reaction_vol_ratio"].notna().any()) else 0.0
+    m4.metric("거래량 배수 (중앙값)", f"{avg_vr:.1f}x" if avg_vr > 0 else "-")
+
+    if filtered.empty:
+        st.info("현재 필터 조건에 해당하는 Earnings Gap-Up 종목이 없습니다. 조건을 완화해 보세요.")
+        return
+
+    _render_screener_distribution_charts(filtered, key_prefix="egap")
+
+    display_cols = [c for c in [
+        "ticker", "sector", "industry", "ind_rs_rank",
+        "earnings_date", "reaction_date", "days_since_gap",
+        "true_gap_pct", "reaction_day_chg_pct", "reaction_vol_ratio",
+        "gap_intact", "post_gap_return_pct",
+        "eps", "eps_forecast", "eps_surprise_pct", "fiscal_quarter",
+        "latest_price", "gap_pre_high", "gap_reaction_low",
+        "rs_percentile", "rs_1m_pct", "rs_3m_pct", "rs_line_phase",
+        "dist_pct_50sma", "atr_multiple", "adv_m", "mktcap_b",
+        "parent_etf", "theme",
+    ] if c in filtered.columns]
+
+    egap_col_config = {
+        "ticker":               st.column_config.TextColumn("티커"),
+        "sector":               st.column_config.TextColumn("섹터"),
+        "industry":             st.column_config.TextColumn("산업"),
+        "ind_rs_rank":          st.column_config.NumberColumn("업종 순위", format="%d"),
+        "earnings_date":        st.column_config.DateColumn("실적 발표일", format="YYYY-MM-DD"),
+        "reaction_date":        st.column_config.DateColumn("반응 거래일", format="YYYY-MM-DD"),
+        "days_since_gap":       st.column_config.NumberColumn("경과일", format="%d일"),
+        "true_gap_pct":         st.column_config.NumberColumn("진성 갭 (%)", format="%+.2f%%", help="(반응일 Low ÷ 전일 High - 1) × 100"),
+        "reaction_day_chg_pct": st.column_config.NumberColumn("반응일 등락률", format="%+.2f%%"),
+        "reaction_vol_ratio":   st.column_config.NumberColumn("거래량 배수", format="%.1fx", help="반응일 거래량 ÷ 직전 50일 평균 거래량"),
+        "gap_intact":           st.column_config.CheckboxColumn("갭 유지", help="반응일 이후 저가가 갭 하단(전일 High)을 이탈하지 않음"),
+        "post_gap_return_pct":  st.column_config.NumberColumn("갭 이후 수익률", format="%+.2f%%", help="반응일 종가 대비 현재가 변화율"),
+        "eps":                  st.column_config.NumberColumn("EPS", format="$%.2f"),
+        "eps_forecast":         st.column_config.NumberColumn("EPS 예상", format="$%.2f"),
+        "eps_surprise_pct":     st.column_config.NumberColumn("EPS 서프라이즈", format="%+.1f%%"),
+        "fiscal_quarter":       st.column_config.TextColumn("회계 분기"),
+        "latest_price":         st.column_config.NumberColumn("현재가 ($)", format="$%.2f"),
+        "gap_pre_high":         st.column_config.NumberColumn("전일 고가 ($)", format="$%.2f", help="갭 하단 지지선"),
+        "gap_reaction_low":     st.column_config.NumberColumn("반응일 저가 ($)", format="$%.2f"),
+        "rs_percentile":        st.column_config.ProgressColumn("RS 백분위", min_value=0, max_value=100, format="%.1f%%"),
+        "rs_1m_pct":            st.column_config.ProgressColumn("1m RS 백분위", min_value=0, max_value=100, format="%.1f%%"),
+        "rs_3m_pct":            st.column_config.ProgressColumn("3m RS 백분위", min_value=0, max_value=100, format="%.1f%%"),
+        "rs_line_phase":        st.column_config.TextColumn("RS Phase"),
+        "dist_pct_50sma":       st.column_config.NumberColumn("50 SMA 이격도", format="%+.1f%%"),
+        "atr_multiple":         st.column_config.NumberColumn("50일선 이격(ATR)", format="%.2f"),
+        "adv_m":                st.column_config.NumberColumn("Avg DV (M$)", format="$%.1fM"),
+        "mktcap_b":             st.column_config.NumberColumn("시가총액 (B)", format="$%.2fB"),
+    }
+
+    def _gap_row_color(row) -> list[str]:
+        if row.get("gap_intact") is True:
+            return ["background-color: rgba(29,158,117,0.12)"] * len(row)
+        return [""] * len(row)
+
+    if "gap_intact" in filtered.columns:
+        styled = filtered[display_cols].style.apply(_gap_row_color, axis=1)
+        st.dataframe(
+            styled,
+            width='stretch',
+            hide_index=True,
+            column_config=egap_col_config,
+            height=600,
+        )
+    else:
+        st.dataframe(
+            filtered[display_cols],
+            width='stretch',
+            hide_index=True,
+            column_config=egap_col_config,
+            height=600,
+        )
+
+    csv_bytes = filtered[display_cols].to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="📥 CSV 다운로드",
+        data=csv_bytes,
+        file_name="earnings_gap_up_screener.csv",
+        mime="text/csv",
+        key="egap_csv_download",
+    )
+
+    _render_ticker_copy_expander(filtered, key_prefix="egap")
+
+
 # ─── Tab 3: 종목 스크리너 ─────────────────────────────────────────────────────
 def _show_screener_tab(
     screener: pd.DataFrame,
     tech_indicators: pd.DataFrame | None = None,
     rs_full: pd.DataFrame | None = None,
+    earnings_gap_df: pd.DataFrame | None = None,
 ) -> None:
     st.subheader("종목 스크리너")
 
@@ -3126,6 +3626,24 @@ def _show_screener_tab(
                 st.session_state[key] = val
         st.session_state["screener_cfg_loaded"] = True
 
+    sub_rs, sub_egap = st.tabs(["📊 RS 스크리너", "🚀 Earnings Gap-Up"])
+
+    with sub_rs:
+        _render_rs_screener(screener, tech_indicators, rs_full, earnings_gap_df)
+
+    with sub_egap:
+        _render_earnings_gap_screener(
+            earnings_gap_df if earnings_gap_df is not None else pd.DataFrame(),
+            screener,
+        )
+
+
+def _render_rs_screener(
+    screener: pd.DataFrame,
+    tech_indicators: pd.DataFrame | None = None,
+    rs_full: pd.DataFrame | None = None,
+    earnings_gap_df: pd.DataFrame | None = None,
+) -> None:
     if screener.empty:
         st.info("스크리너 데이터가 없습니다.")
         return
@@ -3140,6 +3658,12 @@ def _show_screener_tab(
                     screener["sector"] = screener["ticker"].map(s_info["sector"])
             except Exception:
                 pass
+
+    # eps 보강 — screener에 없으면 earnings_gap_df에서 매핑
+    if "eps" not in screener.columns and earnings_gap_df is not None and not earnings_gap_df.empty:
+        if "eps" in earnings_gap_df.columns:
+            _eps_map = earnings_gap_df.drop_duplicates("ticker").set_index("ticker")["eps"]
+            screener["eps"] = screener["ticker"].map(_eps_map)
 
     # atr_pct 보강 — screener에 없으면 tech_indicators 최신 날짜 기준으로 join
     if "atr_pct" not in screener.columns and tech_indicators is not None and not tech_indicators.empty:
@@ -3227,6 +3751,7 @@ def _show_screener_tab(
 
     has_price   = "latest_price"      in screener.columns
     has_adv     = "avg_dollar_volume" in screener.columns
+    has_avg_vol = "avg_volume_50d"    in screener.columns
     has_mktcap  = "market_cap"        in screener.columns
     has_atr_pct = "atr_pct"           in screener.columns
 
@@ -3263,6 +3788,12 @@ def _show_screener_tab(
         )
         etf_only = st.checkbox(
             "ETF 편입 종목만", value=False, key="screener_etf_only"
+        )
+        eps_positive_only = st.checkbox(
+            "흑자 기업만 (EPS > 0)",
+            value=False,
+            key="screener_eps_positive_only",
+            help="최근 분기 실적 기준 EPS > 0인 흑자 기업만 표시합니다 (실적 미수집 종목 제외).",
         )
     with f3:
         selected_phase = st.multiselect(
@@ -3326,8 +3857,8 @@ def _show_screener_tab(
             key="screener_ticker_search",
         )
 
-    # ── 필터 컨트롤 행 2 (Price / ADV / 시가총액 / ATR% / 50일선 이격도 / 업종 순위) ──────
-    g1, g2, g3, g4, g5, g6, g7 = st.columns([3, 3, 3, 3, 3, 3, 3])
+    # ── 필터 컨트롤 행 2 (Price / ADV / 평균 거래량 / 시가총액 / ATR% / 50일선 이격도 / 업종 순위) ──
+    g1, g2, g3, g4, g5, g6, g7, g8 = st.columns(8)
 
     with g1:
         price_min = st.number_input(
@@ -3337,38 +3868,46 @@ def _show_screener_tab(
         )
     with g2:
         adv_min_m = st.number_input(
-            "Avg Dollar Volume 최솟값 (백만$, M)",
+            "거래대금 중앙값 최솟값 (백만$, M)",
             min_value=0.0, value=5.0, step=1.0,
             key="screener_adv_min",
+            help="최근 20거래일 일일 거래대금(종가×거래량)의 중앙값.",
         )
     with g3:
+        avg_vol_min_k = st.number_input(
+            "50일 거래량 중앙값 최솟값 (K, 천 주)",
+            min_value=0.0, value=0.0, step=50.0,
+            key="screener_avg_vol_min",
+            help="최근 50거래일 거래량 중앙값(천 주 단위, 예: 400 = 40만 주). 0이면 필터 미적용.",
+        )
+    with g4:
         mktcap_min_b = st.number_input(
             "시가총액 최솟값 (B, 십억$)",
             min_value=0.0, value=0.0, step=0.5,
             key="screener_mktcap_min",
         )
-    with g4:
+    with g5:
         atr_pct_min = st.number_input(
             "ATR% 최솟값",
             min_value=0.0, value=3.5, step=0.5,
             key="screener_atr_pct_min",
             help="14일 ATR ÷ 종가 × 100. 변동성이 일정 수준 이상인 종목만 표시.",
         )
-    with g5:
+    with g6:
         atr_multiple_max = st.number_input(
             "50일선 이격도 최댓값",
             min_value=0.0, value=6.0, step=0.5,
             key="screener_atr_multiple_max",
             help="50일선으로부터 ATR 몇 배 이내 종목만 표시. 0이면 필터 미적용.",
         )
-    with g6:
+    with g7:
         ind_rank_max = st.number_input(
             "업종 순위 상위 N위 이내",
             min_value=0, value=0, step=1,
             key="screener_ind_rank_max",
             help="해당 순위 이내 업종에 속한 종목만 표시. 0이면 필터 미적용.",
         )
-    with g7:
+    with g8:
         stack_days_min = st.number_input(
             "정배열 연속 유지일 최솟값",
             min_value=0, value=0, step=5,
@@ -3388,6 +3927,7 @@ def _show_screener_tab(
             "최근 RS 신고가순":     "rs_line_nh_days_ago",
             "50 SMA 이격도순":     "dist_pct_50sma",
             "200 SMA 이격도순":    "dist_pct_200sma",
+            "50일 거래량 중앙값순":  "avg_volume_50d",
         }
         sort_label = st.selectbox(
             "정렬 기준",
@@ -3439,6 +3979,8 @@ def _show_screener_tab(
         filtered = filtered[filtered["rs_line_stack_days"].fillna(0) >= stack_days_min]
     if etf_only and "parent_etf" in filtered.columns:
         filtered = filtered[filtered["parent_etf"] != ""]
+    if eps_positive_only and "eps" in filtered.columns:
+        filtered = filtered[filtered["eps"].fillna(-np.inf) > 0]
     if rs_nh_filter == "오늘 신고가":
         if "rs_line_nh_today" in filtered.columns:
             filtered = filtered[filtered["rs_line_nh_today"] == True]
@@ -3467,6 +4009,9 @@ def _show_screener_tab(
     if has_adv and adv_min_m > 0:
         adv_min_raw = adv_min_m * 1_000_000
         filtered = filtered[filtered["avg_dollar_volume"].fillna(0) >= adv_min_raw]
+    if has_avg_vol and avg_vol_min_k > 0:
+        avg_vol_min_raw = avg_vol_min_k * 1_000
+        filtered = filtered[filtered["avg_volume_50d"].fillna(0) >= avg_vol_min_raw]
     if has_mktcap and mktcap_min_b > 0:
         mktcap_min_raw = mktcap_min_b * 1e9
         filtered = filtered[filtered["market_cap"].fillna(0) >= mktcap_min_raw]
@@ -3525,6 +4070,8 @@ def _show_screener_tab(
     # 표시용 단위 변환 컬럼 추가
     if has_adv:
         filtered["adv_m"] = filtered["avg_dollar_volume"] / 1_000_000
+    if has_avg_vol:
+        filtered["avg_vol_k"] = filtered["avg_volume_50d"] / 1_000
     if has_mktcap:
         filtered["mktcap_b"] = filtered["market_cap"] / 1e9
     st.caption(f"총 {len(filtered):,}개 종목 (전체 {len(screener):,}개 중)")
@@ -3535,6 +4082,8 @@ def _show_screener_tab(
         caption_parts.append(f"주가 MA: {', '.join(selected_price_ma)}")
     if rs_nh_filter != "전체":
         caption_parts.append(f"RS Line 신고가: {rs_nh_filter}")
+    if eps_positive_only:
+        caption_parts.append("흑자 기업(EPS > 0)")
     if caption_parts:
         sort_dir_str = "오름차순" if is_ascending else "내림차순"
         st.caption(
@@ -3555,12 +4104,13 @@ def _show_screener_tab(
         "dist_pct_50sma", "dist_pct_200sma",
         "latest_price", "sma_50", "sma_200",
         "atr_multiple",
-        "adv_m", "mktcap_b", "atr_pct",
+        "adv_m", "avg_vol_k", "mktcap_b", "atr_pct", "eps",
         "parent_etf", "theme",
     ] if c in filtered.columns]
 
     col_config = {
         "sector":        st.column_config.TextColumn("섹터"),
+        "eps":           st.column_config.NumberColumn("EPS", format="$%.2f", help="최근 분기 발표 EPS"),
         "rs_rank":       st.column_config.NumberColumn("RS 순위",     format="%d"),
         "rs_percentile": st.column_config.ProgressColumn(
             "RS 백분위", min_value=0, max_value=100, format="%.1f%%"
@@ -3568,7 +4118,8 @@ def _show_screener_tab(
         "rs_score":      st.column_config.NumberColumn("RS Score",    format="%.3f"),
         "rs_slope":      st.column_config.NumberColumn("RS Slope",    format="%.4f"),
         "latest_price":  st.column_config.NumberColumn("Price ($)",   format="$%.2f"),
-        "adv_m":         st.column_config.NumberColumn("Avg DV (M$)", format="$%.1fM"),
+        "adv_m":         st.column_config.NumberColumn("거래대금 중앙값 (M$)", format="$%.1fM", help="최근 20거래일 일일 거래대금 중앙값"),
+        "avg_vol_k":     st.column_config.NumberColumn("50일 거래량 중앙값 (K)", format="%,.0fK", help="최근 50거래일 거래량 중앙값 (천 주 단위)"),
         "mktcap_b":      st.column_config.NumberColumn("시가총액 (B)",  format="$%.2fB"),
         "price_chg_pct":    st.column_config.NumberColumn("1D 등락률", format="%.2f%%"),
         "price_chg_5d_pct": st.column_config.NumberColumn("1W 등락률", format="%.2f%%"),
@@ -3642,69 +4193,7 @@ def _show_screener_tab(
 
     # ── 티커 목록 복사 ────────────────────────────────────────────────────────
     # st.code 우측 상단의 복사 버튼으로 클립보드에 그대로 담긴다.
-    if "ticker" in filtered.columns and not filtered.empty:
-        all_tickers = filtered["ticker"].dropna().astype(str).str.strip()
-        all_tickers = all_tickers[all_tickers != ""].drop_duplicates().tolist()
-
-        with st.expander(f"📋 티커 목록 복사 (총 {len(all_tickers):,}개)"):
-            has_ind = "industry" in filtered.columns
-            if has_ind:
-                c_sep, c_ind = st.columns([4, 6])
-            else:
-                c_sep = st.container()
-
-            with c_sep:
-                sep_label = st.radio(
-                    "구분자",
-                    options=["쉼표 (NVDA, TSLA)", "공백 (NVDA TSLA)", "줄바꿈"],
-                    index=0,
-                    horizontal=True,
-                    key="screener_copy_sep",
-                )
-
-            selected_industries = []
-            if has_ind:
-                with c_ind:
-                    ind_series = filtered["industry"].fillna("(미분류)").astype(str).str.strip()
-                    ind_series = ind_series.replace("", "(미분류)")
-                    ind_counts = ind_series.value_counts()
-                    ind_options = list(ind_counts.index)
-
-                    # session_state에 저장된 선택값 중 현재 options에 없는 항목 정리 (필터 변경 시 예외 방지)
-                    if "screener_copy_industry" in st.session_state:
-                        valid_vals = [v for v in st.session_state["screener_copy_industry"] if v in ind_options]
-                        if len(valid_vals) != len(st.session_state["screener_copy_industry"]):
-                            st.session_state["screener_copy_industry"] = valid_vals
-
-                    selected_industries = st.multiselect(
-                        "복사할 업종 선택 (미선택 시 전체 복사)",
-                        options=ind_options,
-                        default=[],
-                        format_func=lambda x: f"{x} ({ind_counts.get(x, 0)})",
-                        placeholder="특정 업종만 선택하여 복사...",
-                        key="screener_copy_industry",
-                    )
-
-            # 대상 티커 추출
-            copy_df = filtered
-            if selected_industries and has_ind:
-                ind_series = filtered["industry"].fillna("(미분류)").astype(str).str.strip().replace("", "(미분류)")
-                copy_df = copy_df[ind_series.isin(selected_industries)]
-
-            tickers = copy_df["ticker"].dropna().astype(str).str.strip()
-            tickers = tickers[tickers != ""].drop_duplicates().tolist()
-
-            sep = {"쉼표 (NVDA, TSLA)": ", ", "공백 (NVDA TSLA)": " "}.get(sep_label, "\n")
-
-            if selected_industries:
-                st.caption(f"선택한 업종 종목: **{len(tickers):,}개** / 전체 {len(all_tickers):,}개")
-            else:
-                st.caption(f"전체 복사 대상: **{len(tickers):,}개**")
-
-            if tickers:
-                st.code(sep.join(tickers), language=None, wrap_lines=True)
-            else:
-                st.info("선택한 업종에 해당하는 종목이 없습니다.")
+    _render_ticker_copy_expander(filtered, key_prefix="screener")
 
 
 # ─── Tab 4: Market Breadth ────────────────────────────────────────────────────
@@ -4091,6 +4580,7 @@ def _show_portfolio_tab(
 
     # FIFO 매칭은 실현손익·보유기간·매매통계·산점도가 모두 의존하는 공통 재료다.
     closed_trades, open_positions = _fifo_match_trades(trade_history)
+    closed_campaigns = _match_position_campaigns(trade_history)
     equity_curve = _build_equity_curve(trade_history, portfolio_snapshot, close_df)
 
     if portfolio_snapshot.empty:
@@ -4144,7 +4634,7 @@ def _show_portfolio_tab(
                   delta_color="off")
         c4.metric("평가손익", f"${unreal_pnl:+,.0f}", delta=f"{unreal_pct:+.2f}%")
         c5.metric("실현손익 누계", f"${realized_pnl:+,.0f}",
-                  delta=f"{len(closed_trades)}건 청산", delta_color="off")
+                  delta=f"{len(closed_campaigns)}포지션 ({len(closed_trades)}체결)", delta_color="off")
         c6.metric("최대 낙폭 (MDD)", f"{mdd:.2f}%",
                   delta=f"일간 ${daily_pnl:+,.0f}", delta_color="off")
 
@@ -4324,12 +4814,24 @@ def _show_portfolio_tab(
 
     # ── 섹션 5: 거래 내역 & 실현손익 ─────────────────────────────────────
     with st.container():
-        st.markdown("#### 📒 거래 내역 & 실현손익")
+        head_c1, head_c2 = st.columns([6, 4])
+        with head_c1:
+            st.markdown("#### 📒 거래 내역 & 실현손익")
+        with head_c2:
+            agg_mode = st.radio(
+                "통계 집계 기준",
+                options=["포지션 단위 (캠페인)", "체결 로트 단위 (FIFO)"],
+                index=0,
+                horizontal=True,
+                key="trade_agg_mode",
+            )
 
-        stats = _calc_trade_stats(closed_trades)
+        active_closed = closed_campaigns if agg_mode.startswith("포지션") else closed_trades
+        stats = _calc_trade_stats(active_closed)
         if stats:
             s1, s2, s3, s4, s5, s6 = st.columns(6)
-            s1.metric("청산 거래", f"{stats['trade_count']}건")
+            s1.metric("청산 단위", f"{stats['trade_count']}건",
+                      delta="캠페인" if agg_mode.startswith("포지션") else "체결로트", delta_color="off")
             s2.metric("승률", f"{stats['win_rate']:.1f}%")
             s3.metric("평균 수익 / 손실",
                       f"{stats['avg_win_pct']:+.1f}% / {stats['avg_loss_pct']:+.1f}%")
@@ -4347,9 +4849,18 @@ def _show_portfolio_tab(
         col_hist, col_pnl = st.columns([6, 4])
 
         with col_hist:
-            trade_period = st.selectbox(
-                "조회 기간", ["최근 30일", "최근 90일", "전체"], key="trade_period_select",
-            )
+            c_period, c_search = st.columns([1, 1])
+            with c_period:
+                trade_period = st.selectbox(
+                    "조회 기간", ["최근 30일", "최근 90일", "전체"], key="trade_period_select",
+                )
+            with c_search:
+                search_ticker = st.text_input(
+                    "종목 티커 검색",
+                    placeholder="예: AAPL (대소문자 무관)",
+                    key="trade_ticker_search",
+                ).strip().upper()
+
             trade_df = trade_history.copy()
             if not trade_df.empty:
                 trade_df["date"] = pd.to_datetime(trade_df["date"])
@@ -4358,22 +4869,127 @@ def _show_portfolio_tab(
                     trade_df = trade_df[
                         trade_df["date"] >= trade_df["date"].max() - pd.Timedelta(days=span)
                     ]
+                if search_ticker and "ticker" in trade_df.columns:
+                    trade_df = trade_df[
+                        trade_df["ticker"].astype(str).str.upper().str.contains(search_ticker, na=False)
+                    ]
                 trade_df = trade_df.sort_values("date", ascending=False)
 
             hist_cols = [c for c in ["date", "ticker", "side", "qty", "price_usd",
                                      "amount_usd", "commission_usd", "tax_usd"]
                          if c in trade_df.columns]
+
+            if search_ticker and not trade_df.empty:
+                # 해당 종목의 전체 체결 이력 기준 포지션 회차(cycle_num) 부여
+                exact_match = trade_history[trade_history["ticker"].astype(str).str.upper() == search_ticker]
+                t_hist = exact_match if not exact_match.empty else trade_history[
+                    trade_history["ticker"].astype(str).str.upper().str.contains(search_ticker, na=False)
+                ]
+                t_hist = _assign_campaign_cycles(t_hist)
+                cycle_list = sorted(t_hist["cycle_num"].unique().tolist())
+                total_cycles = len(cycle_list)
+
+                active_subset = t_hist
+                current_cycle_label = "전체 통산"
+
+                if total_cycles > 1:
+                    # 2회 이상 독립 매매 발생 시 회차 선택 라디오 제공
+                    cycle_options = [f"전체 통산 (총 {total_cycles}회차)"]
+                    cycle_map = {cycle_options[0]: 0}
+
+                    for c_num in cycle_list:
+                        c_sub = t_hist[t_hist["cycle_num"] == c_num]
+                        o_date = c_sub["date"].min().strftime("%m/%d")
+                        c_date = c_sub["date"].max().strftime("%m/%d")
+                        c_b = c_sub[c_sub["side"] == "BUY"]["amount_usd"].sum()
+                        c_s = c_sub[c_sub["side"] == "SELL"]["amount_usd"].sum()
+                        c_pnl = c_s - c_b
+                        opt_name = f"{c_num}회차 ({o_date}~{c_date}, ${c_pnl:+,.0f})"
+                        cycle_options.append(opt_name)
+                        cycle_map[opt_name] = c_num
+
+                    selected_opt = st.radio(
+                        "포지션 회차 선택",
+                        options=cycle_options,
+                        index=0,
+                        horizontal=True,
+                        key=f"cycle_select_{search_ticker}",
+                    )
+                    sel_cycle = cycle_map[selected_opt]
+
+                    if sel_cycle > 0:
+                        active_subset = t_hist[t_hist["cycle_num"] == sel_cycle]
+                        current_cycle_label = f"{sel_cycle}회차"
+                        # 하단 거래 내역 테이블도 해당 회차 체결 내역으로 필터링
+                        trade_df = trade_df[trade_df["order_id"].isin(active_subset["order_id"])]
+                    else:
+                        current_cycle_label = f"전체 통산 ({total_cycles}회차)"
+
+                    # 체결 테이블에 회차 컬럼 추가
+                    if "order_id" in trade_df.columns:
+                        order_to_cycle = dict(zip(t_hist["order_id"], t_hist["cycle_num"]))
+                        trade_df["cycle_num"] = trade_df["order_id"].map(order_to_cycle).fillna(1).astype(int)
+                        if "cycle_num" not in hist_cols:
+                            hist_cols = ["cycle_num"] + hist_cols
+
+                # 포지션 메트릭 계산 (선택된 회차 또는 전체 통산)
+                buys = active_subset[active_subset["side"] == "BUY"]
+                sells = active_subset[active_subset["side"] == "SELL"]
+
+                b_qty = float(buys["qty"].sum()) if not buys.empty else 0.0
+                b_amt = float(buys["amount_usd"].sum()) if not buys.empty else 0.0
+                b_avg = (b_amt / b_qty) if b_qty > 0 else 0.0
+
+                s_qty = float(sells["qty"].sum()) if not sells.empty else 0.0
+                s_amt = float(sells["amount_usd"].sum()) if not sells.empty else 0.0
+                s_avg = (s_amt / s_qty) if s_qty > 0 else 0.0
+
+                fees = float(active_subset["commission_usd"].sum() + active_subset["tax_usd"].sum()) if not active_subset.empty else 0.0
+                net_qty = b_qty - s_qty
+                pnl_usd = s_amt - b_amt
+                pnl_pct = (pnl_usd / b_amt * 100) if b_amt > 0 else 0.0
+
+                with st.container():
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric(
+                        "총 매수 (BUY)",
+                        f"${b_amt:,.2f}",
+                        delta=f"{b_qty:g}주 · 평단 ${b_avg:,.2f}" if b_qty else "매수 없음",
+                        delta_color="off",
+                    )
+                    m2.metric(
+                        "총 매도 (SELL)",
+                        f"${s_amt:,.2f}",
+                        delta=f"{s_qty:g}주 · 평단 ${s_avg:,.2f}" if s_qty else "매도 없음",
+                        delta_color="off",
+                    )
+                    m3.metric(
+                        f"실현 손익 ({current_cycle_label})",
+                        f"${pnl_usd:+,.2f}",
+                        delta=f"{pnl_pct:+.2f}%",
+                    )
+                    status_desc = "전량 청산" if abs(net_qty) < 1e-6 else f"비용 ${fees:,.2f}"
+                    m4.metric(
+                        "잔여 수량",
+                        f"{net_qty:g}주",
+                        delta=status_desc,
+                        delta_color="off",
+                    )
+
+            if trade_df.empty and search_ticker:
+                st.caption(f"'{search_ticker}' 검색 결과가 없습니다.")
             st.dataframe(
                 trade_df[hist_cols] if not trade_df.empty else pd.DataFrame(columns=hist_cols),
                 width='stretch',
                 hide_index=True,
                 column_config={
+                    "cycle_num":      st.column_config.NumberColumn("회차",     format="%d회"),
                     "date":           st.column_config.DateColumn("날짜",    format="YYYY-MM-DD"),
                     "ticker":         st.column_config.TextColumn("종목"),
                     "side":           st.column_config.TextColumn("구분"),
                     "qty":            st.column_config.NumberColumn("수량",     format="%.0f"),
                     "price_usd":      st.column_config.NumberColumn("단가",     format="$%.2f"),
-                    "amount_usd":     st.column_config.NumberColumn("체결금액", format="$%.0f"),
+                    "amount_usd":     st.column_config.NumberColumn("체결금액", format="$%.2f"),
                     "commission_usd": st.column_config.NumberColumn("수수료",   format="$%.2f"),
                     "tax_usd":        st.column_config.NumberColumn("세금",     format="$%.2f"),
                 },
@@ -4421,14 +5037,16 @@ def _show_portfolio_tab(
     with st.container():
         st.markdown("#### ⏳ 보유기간 × 수익률")
 
-        if closed_trades.empty and holdings.empty:
+        if active_closed.empty and holdings.empty:
             st.info("표시할 포지션이 없습니다.")
         else:
-            _render_holding_scatter(closed_trades, holdings)
-            st.caption(
+            _render_holding_scatter(active_closed, holdings)
+            caption = (
                 "오른쪽 위(오래 들고 크게 번 거래)가 많아야 추세추종이 제대로 작동한 것입니다. "
                 "왼쪽 위에 몰려 있으면 수익을 너무 빨리 실현하고 있다는 신호입니다."
             )
+            caption += f" (현재 집계 기준: {agg_mode})"
+            st.caption(caption)
 
     st.divider()
 
@@ -5190,6 +5808,7 @@ def main() -> None:
     # 여러 탭이 공유하는 프레임은 여기서 한 번만 로드해 넘긴다(@st.cache_data라 비용은 동일).
     breadth_df      = load_breadth_metrics()
     tech_indicators = load_technical_indicators()
+    earnings_gap_df = load_earnings_gap_screener()
 
     render_sidebar(rs_full)
 
@@ -5226,7 +5845,7 @@ def main() -> None:
         _show_theme_tab(theme_summary, rs_full)
 
     with tab5:
-        _show_screener_tab(screener, tech_indicators, rs_full)
+        _show_screener_tab(screener, tech_indicators, rs_full, earnings_gap_df)
 
     with tab6:
         _show_portfolio_tab(

@@ -20,6 +20,7 @@ from data_loader import (
     calculate_market_caps_from_ohlcv,
     download_ohlcv,
     download_spy_close,
+    fetch_earnings_calendar,
     fetch_etf_top_holdings,
     fetch_filtered_universe,
     fetch_sector_industry_map,
@@ -29,6 +30,7 @@ from data_loader import (
 
 DOWNLOAD_PERIOD = "16mo"
 ETF_TOP_HOLDINGS_LIMIT = 10
+EARNINGS_LOOKBACK_DAYS = 120
 # ETF 보유종목 재수집 주기(일). 캐시가 이 일수 이내로 신선하면 재수집을 건너뛴다.
 # 지수형 ETF는 분기 리밸런싱이라 30일이면 충분히 신선하며, 매 실행 전체 재수집이
 # 소모하던 요청 예산(특히 yfinance=야후 레이트리밋)과 시간을 절약한다.
@@ -267,6 +269,11 @@ def run_download() -> None:
     
     # 3. 중간 결과 저장 (.intermediate/market_caps.parquet)
     _save_series(market_caps, "market_caps")
+
+    # [Step 8] 최근 분기 실적 발표 캘린더 수집 (NASDAQ Earnings Calendar)
+    print(f"[Step 8/8] 실적 발표 캘린더 수집 (최근 {EARNINGS_LOOKBACK_DAYS}일)...")
+    earnings_df = fetch_earnings_calendar(lookback_days=EARNINGS_LOOKBACK_DAYS)
+    _save_intermediate(earnings_df, "earnings_calendar")
 
     print("=" * 60)
     print("데이터 다운로드 및 시가총액 계산 완료!")

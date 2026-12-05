@@ -533,7 +533,7 @@ def build_stock_screener(
 
     ETF(섹터·테마 포함)는 etf_tickers로 제외하고 순수 개별 종목만 반환.
     ETF 보유 종목 매핑(etf_holdings)과 테마(etf_to_theme)는 선택적 enrichment.
-    prices_df / volume_df가 주어지면 latest_price, avg_dollar_volume 컬럼 추가.
+    prices_df / volume_df가 주어지면 latest_price, avg_dollar_volume, avg_volume_50d 컬럼 추가.
     market_cap_s(ticker→시가총액 $)가 주어지면 market_cap 컬럼 추가.
     rs_line_nh_snap_df가 주어지면 rs_line_nh_today, rs_line_nh_1m, rs_line_nh_3m, rs_line_nh_days_ago 추가.
     사전 필터링 없이 전체를 저장 — 필터링은 대시보드(app.py)에서 수행.
@@ -569,10 +569,16 @@ def build_stock_screener(
             common_cols = prices_df.columns.intersection(volume_df.columns)
             p_tail = prices_df[common_cols].tail(n)
             v_tail = volume_df[common_cols].tail(n).replace(0, np.nan)  # 비거래일 제외
-            avg_dv: pd.Series = (p_tail * v_tail).mean(skipna=True)
+            avg_dv: pd.Series = (p_tail * v_tail).median(skipna=True)
             stocks_df['avg_dollar_volume'] = stocks_df['ticker'].map(avg_dv)
+
+            n_vol = min(50, len(volume_df))
+            v_50_tail = volume_df.tail(n_vol).replace(0, np.nan)
+            avg_vol_50d: pd.Series = v_50_tail.median(skipna=True)
+            stocks_df['avg_volume_50d'] = stocks_df['ticker'].map(avg_vol_50d)
         else:
             stocks_df['avg_dollar_volume'] = np.nan
+            stocks_df['avg_volume_50d'] = np.nan
 
         # ── 주가 이동평균선 (SMA 20, 50, 200) 및 이격도 ─────────────────────
         sma_20 = prices_df.rolling(20, min_periods=20).mean().iloc[-1]
@@ -600,6 +606,7 @@ def build_stock_screener(
     else:
         stocks_df['latest_price'] = np.nan
         stocks_df['avg_dollar_volume'] = np.nan
+        stocks_df['avg_volume_50d'] = np.nan
         stocks_df['sma_20'] = np.nan
         stocks_df['sma_50'] = np.nan
         stocks_df['sma_200'] = np.nan
@@ -661,7 +668,7 @@ def build_stock_screener(
         stocks_df = stocks_df.merge(rs_line_nh_snap_df, on='ticker', how='left')
 
     cols = ['ticker', 'rs_rank', 'rs_percentile', 'rs_score', 'rs_slope',
-            'latest_price', 'avg_dollar_volume', 'market_cap', 'industry', 'parent_etf', 'theme',
+            'latest_price', 'avg_dollar_volume', 'avg_volume_50d', 'market_cap', 'industry', 'parent_etf', 'theme',
             'sma_20', 'sma_50', 'sma_200', 'dist_pct_50sma', 'dist_pct_200sma',
             'price_above_sma20', 'price_above_sma50', 'price_above_sma200',
             'sma50_above_sma200', 'sma20_above_sma50',
@@ -944,6 +951,233 @@ def build_technical_indicators(
     return result
 
 
+def _load_wide_ohlcv(path: str) -> pd.DataFrame | None:
+    """date x ticker 형태의 OHLCV parquet을 로드하고 0을 NaN으로 정규화합니다."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        df = pd.read_parquet(path)
+        df.index = pd.to_datetime(df.index)
+        return df.sort_index().replace(0, np.nan)
+    except Exception as exc:
+        logger.warning(f"{path} 로드 실패: {exc}")
+        return None
+
+
+def build_earnings_gap_screener(
+    earnings_df: pd.DataFrame,
+    close_df: pd.DataFrame,
+    high_df: pd.DataFrame,
+    low_df: pd.DataFrame,
+    volume_df: pd.DataFrame | None,
+    screener_df: pd.DataFrame,
+    tech_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """
+    최근 분기 실적 발표일 기준 진성 갭(True Gap = Low(t) / High(t-1) - 1) 스냅샷을 생성합니다.
+
+    종목별로 현재까지 완료된 가장 최근 실적 발표 1건을 기준으로 반응일을 판별하고,
+    진성 갭 %, 반응일 등락률, 거래량 배수, 갭 미메움 여부 및 RS/기술적 지표를 결합합니다.
+    """
+    if earnings_df is None or earnings_df.empty or high_df is None or low_df is None:
+        return pd.DataFrame()
+
+    # 공통 거래일 & 티커 정렬 (raw 가격 유지: ffill 없이 실제 거래일 판별)
+    common_dates = high_df.index.intersection(low_df.index).intersection(close_df.index).sort_values()
+    if len(common_dates) < 2:
+        return pd.DataFrame()
+
+    h = high_df.reindex(index=common_dates).replace(0, np.nan)
+    l = low_df.reindex(index=common_dates).replace(0, np.nan)
+    c = close_df.reindex(index=common_dates).replace(0, np.nan)
+
+    if volume_df is not None and not volume_df.empty:
+        v = volume_df.reindex(index=common_dates, columns=h.columns).replace(0, np.nan)
+        avg_vol_50 = v.rolling(50, min_periods=10).mean().shift(1)
+    else:
+        v = None
+        avg_vol_50 = None
+
+    latest_date = common_dates[-1]
+    latest_pos = len(common_dates) - 1
+
+    # ETF 제외: screener_df에 포함된 개별주 유니버스만 대상
+    universe_tickers = set(screener_df["ticker"].dropna().astype(str)) if not screener_df.empty else set(h.columns)
+    valid_cols = {t: idx for idx, t in enumerate(h.columns) if t in universe_tickers and t in l.columns and t in c.columns}
+
+    edf = earnings_df.copy()
+    edf["ticker"] = edf["ticker"].astype(str).str.strip().str.upper()
+    edf["earnings_date"] = pd.to_datetime(edf["earnings_date"]).dt.normalize()
+    # 아직 장이 열리지 않은 미래 실적 발표 예정일은 제외하고 최신 거래일 이하만 사용
+    edf = edf[(edf["earnings_date"] <= latest_date) & (edf["ticker"].isin(valid_cols))]
+    if edf.empty:
+        return pd.DataFrame()
+
+    # 종목별 가장 최근 분기 실적 1건 선택
+    edf = (
+        edf.sort_values(["ticker", "earnings_date"])
+        .drop_duplicates(subset=["ticker"], keep="last")
+        .reset_index(drop=True)
+    )
+
+    h_arr = h.to_numpy(dtype=float)
+    l_arr = l.to_numpy(dtype=float)
+    c_arr = c.to_numpy(dtype=float)
+    v_arr = v.to_numpy(dtype=float) if v is not None else None
+    av_arr = avg_vol_50.to_numpy(dtype=float) if avg_vol_50 is not None else None
+
+    date_ns = common_dates.to_numpy()
+    records: list[dict[str, Any]] = []
+
+    for row in edf.itertuples(index=False):
+        ticker = row.ticker
+        col_idx = valid_cols.get(ticker)
+        if col_idx is None:
+            continue
+
+        ed_ts = row.earnings_date
+        t_pos = int(np.searchsorted(date_ns, np.datetime64(ed_ts), side="left"))
+        if t_pos >= len(date_ns):
+            continue
+
+        is_exact_trading_day = (pd.Timestamp(date_ns[t_pos]).normalize() == ed_ts)
+        r_time = str(getattr(row, "report_time", "") or "").strip()
+
+        if r_time == "time-pre-market":
+            candidates = [t_pos]
+        elif r_time == "time-after-hours":
+            candidates = [t_pos + 1] if is_exact_trading_day else [t_pos]
+        else:
+            # 'time-not-supplied' 등 발표 시점이 불분명한 경우 당일(t)과 익일(t+1) 모두 확인
+            candidates = [t_pos, t_pos + 1] if is_exact_trading_day else [t_pos]
+
+        best_cand: dict[str, Any] | None = None
+        for k in candidates:
+            if k < 1 or k >= len(date_ns):
+                continue
+
+            # 직전 유효 거래일 탐색 (휴면/거래정지 NaN 방어)
+            prev_k = k - 1
+            while prev_k >= 0 and (np.isnan(h_arr[prev_k, col_idx]) or np.isnan(c_arr[prev_k, col_idx])):
+                if k - prev_k > 5:
+                    prev_k = -1
+                    break
+                prev_k -= 1
+            if prev_k < 0:
+                continue
+
+            curr_low = l_arr[k, col_idx]
+            curr_high = h_arr[k, col_idx]
+            curr_close = c_arr[k, col_idx]
+            prev_high = h_arr[prev_k, col_idx]
+            prev_close = c_arr[prev_k, col_idx]
+
+            if np.isnan(curr_low) or np.isnan(curr_close) or np.isnan(prev_high) or prev_high <= 0 or curr_low <= 0:
+                continue
+
+            true_gap_pct = (curr_low / prev_high - 1.0) * 100.0
+            day_chg_pct = (curr_close / prev_close - 1.0) * 100.0 if prev_close > 0 else np.nan
+
+            vol_ratio = np.nan
+            if v_arr is not None and av_arr is not None:
+                curr_v = v_arr[k, col_idx]
+                base_v = av_arr[k, col_idx]
+                if not np.isnan(curr_v) and not np.isnan(base_v) and base_v > 0:
+                    vol_ratio = curr_v / base_v
+
+            cand = {
+                "k": k,
+                "prev_k": prev_k,
+                "true_gap_pct": true_gap_pct,
+                "day_chg_pct": day_chg_pct,
+                "vol_ratio": vol_ratio,
+                "prev_high": prev_high,
+                "curr_low": curr_low,
+                "curr_high": curr_high,
+                "curr_close": curr_close,
+            }
+            if best_cand is None:
+                best_cand = cand
+            else:
+                # 양수 진성 갭이 있는 경우 가장 큰 진성 갭을 반응일로 선택,
+                # 둘 다 0 이하인 경우에는 거래량 배수가 더 큰 날을 반응일로 선택
+                b_gap = best_cand["true_gap_pct"]
+                c_gap = cand["true_gap_pct"]
+                if (c_gap > 0 or b_gap > 0):
+                    if c_gap > b_gap:
+                        best_cand = cand
+                else:
+                    b_vr = best_cand["vol_ratio"] if not np.isnan(best_cand["vol_ratio"]) else -1.0
+                    c_vr = cand["vol_ratio"] if not np.isnan(cand["vol_ratio"]) else -1.0
+                    if c_vr > b_vr:
+                        best_cand = cand
+
+        if best_cand is None:
+            continue
+
+        k = best_cand["k"]
+        prev_high = best_cand["prev_high"]
+        curr_close = best_cand["curr_close"]
+
+        # 반응일 이후 최신일까지의 종가 및 갭 유지(미메움) 여부
+        latest_col_vals = c_arr[k:, col_idx]
+        valid_latest = latest_col_vals[~np.isnan(latest_col_vals)]
+        latest_px = float(valid_latest[-1]) if len(valid_latest) > 0 else np.nan
+        post_gap_ret = ((latest_px / curr_close - 1.0) * 100.0) if (curr_close > 0 and not np.isnan(latest_px)) else np.nan
+
+        lows_since = l_arr[k:, col_idx]
+        lows_valid = lows_since[~np.isnan(lows_since)]
+        min_low_since = float(np.min(lows_valid)) if len(lows_valid) > 0 else np.nan
+        gap_intact = bool(not np.isnan(min_low_since) and min_low_since >= prev_high)
+
+        records.append({
+            "ticker": ticker,
+            "earnings_date": ed_ts,
+            "reaction_date": pd.Timestamp(date_ns[k]),
+            "report_time": r_time,
+            "fiscal_quarter": str(getattr(row, "fiscal_quarter", "") or ""),
+            "eps": getattr(row, "eps", np.nan),
+            "eps_forecast": getattr(row, "eps_forecast", np.nan),
+            "eps_surprise_pct": getattr(row, "eps_surprise_pct", np.nan),
+            "true_gap_pct": round(float(best_cand["true_gap_pct"]), 2),
+            "reaction_day_chg_pct": round(float(best_cand["day_chg_pct"]), 2) if not np.isnan(best_cand["day_chg_pct"]) else np.nan,
+            "reaction_vol_ratio": round(float(best_cand["vol_ratio"]), 2) if not np.isnan(best_cand["vol_ratio"]) else np.nan,
+            "days_since_gap": int(latest_pos - k),
+            "gap_pre_high": round(float(prev_high), 2),
+            "gap_reaction_low": round(float(best_cand["curr_low"]), 2),
+            "gap_reaction_close": round(float(curr_close), 2),
+            "post_gap_return_pct": round(float(post_gap_ret), 2) if not np.isnan(post_gap_ret) else np.nan,
+            "gap_intact": gap_intact,
+        })
+
+    if not records:
+        return pd.DataFrame()
+
+    gap_df = pd.DataFrame(records)
+
+    # 기존 stock_screener 스냅샷과 결합해 RS/가격/시총/섹터/산업/이평선 지표 보강
+    if screener_df is not None and not screener_df.empty:
+        enrich_cols = [c_name for c_name in [
+            "ticker", "sector", "industry", "latest_price",
+            "rs_rank", "rs_percentile", "rs_1m_pct", "rs_3m_pct", "rs_slope",
+            "rs_line_phase", "rs_line_ma_stack", "rs_line_stack_days",
+            "sma_20", "sma_50", "sma_200",
+            "dist_pct_50sma", "dist_pct_200sma",
+            "atr_multiple", "avg_dollar_volume", "market_cap",
+            "parent_etf", "theme",
+        ] if c_name in screener_df.columns]
+        gap_df = gap_df.merge(screener_df[enrich_cols].drop_duplicates("ticker"), on="ticker", how="left")
+
+    if tech_df is not None and not tech_df.empty and "atr_pct" in tech_df.columns:
+        tech_latest = tech_df["date"].max()
+        atr_snap = tech_df[tech_df["date"] == tech_latest][["ticker", "atr_pct"]].drop_duplicates("ticker")
+        gap_df = gap_df.merge(atr_snap, on="ticker", how="left")
+
+    gap_df = gap_df.sort_values(["true_gap_pct", "reaction_date"], ascending=[False, False]).reset_index(drop=True)
+    logger.info(f"Earnings Gap-Up 스냅샷 생성 완료: {len(gap_df):,}개 종목")
+    return gap_df
+
+
 def run_pipeline(config: Dict[str, Any]) -> None:
     """
     전체 전처리 파이프라인 실행. (로드 -> RS/기울기/랭크 계산 -> 요약 추출 -> 저장)
@@ -1196,6 +1430,48 @@ def run_pipeline(config: Dict[str, Any]) -> None:
     )
     screener = pd.merge(screener, _atr_snap, on='ticker', how='left')
 
+    # 6-D. Earnings Gap-Up 스냅샷 계산 (최근 분기 실적 발표 기준 진성 갭)
+    earnings_path = config.get("earnings_calendar_path", ".intermediate/earnings_calendar.parquet")
+    if os.path.exists(earnings_path):
+        try:
+            earnings_df = pd.read_parquet(earnings_path)
+            if not earnings_df.empty and "eps" in earnings_df.columns:
+                _edf_eps = earnings_df.copy()
+                _edf_eps["ticker"] = _edf_eps["ticker"].astype(str).str.strip().str.upper()
+                _edf_eps["earnings_date"] = pd.to_datetime(_edf_eps["earnings_date"]).dt.normalize()
+                _edf_eps = _edf_eps[(_edf_eps["earnings_date"] <= _snap_date) & _edf_eps["eps"].notna()]
+                if not _edf_eps.empty:
+                    _eps_map = (
+                        _edf_eps.sort_values(["ticker", "earnings_date"])
+                        .drop_duplicates("ticker", keep="last")
+                        .set_index("ticker")["eps"]
+                    )
+                    screener["eps"] = screener["ticker"].map(_eps_map)
+            raw_close_df = _load_wide_ohlcv(close_path)
+            gap_high_df = tech_high_df if tech_high_df is not None else _load_wide_ohlcv(
+                config.get("high_path", ".intermediate/high.parquet")
+            )
+            gap_low_df = tech_low_df if tech_low_df is not None else _load_wide_ohlcv(
+                config.get("low_path", ".intermediate/low.parquet")
+            )
+            if raw_close_df is not None and gap_high_df is not None and gap_low_df is not None:
+                earnings_gap_df = build_earnings_gap_screener(
+                    earnings_df=earnings_df,
+                    close_df=raw_close_df,
+                    high_df=gap_high_df,
+                    low_df=gap_low_df,
+                    volume_df=vol_df,
+                    screener_df=screener,
+                    tech_df=tech_df,
+                )
+                if not earnings_gap_df.empty:
+                    earnings_gap_df.to_parquet(output_dir / "earnings_gap_screener.parquet", index=False)
+                    logger.info("earnings_gap_screener.parquet 저장 완료")
+        except Exception as _e:
+            logger.warning(f"Earnings Gap-Up 계산 실패: {_e}")
+    else:
+        logger.info("earnings_calendar.parquet이 없어 Earnings Gap-Up 계산을 건너뜁니다.")
+
     # 7. 저장
     logger.info("결과물 파켓(parquet) 저장 중")
     sector_summary.to_parquet(output_dir / "sector_summary.parquet", index=False)
@@ -1237,6 +1513,7 @@ if __name__ == "__main__":
         "etf_info_path": ".intermediate/etf_info.parquet",
         "etf_holdings_path": ".intermediate/etf_top_holdings.parquet",
         "spy_close_path": ".intermediate/spy_close.parquet",
+        "earnings_calendar_path": ".intermediate/earnings_calendar.parquet",
         "output_dir": "output",
         "benchmark": "SPY",
         "breadth_tickers": _breadth_tickers,  # NYSE/NASDAQ/AMEX Market Breadth 계산용

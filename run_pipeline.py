@@ -57,6 +57,7 @@ def _step_engine() -> None:
         "sector_info_path": ".intermediate/sector_info.parquet",
         "high_path":        ".intermediate/high.parquet",
         "low_path":         ".intermediate/low.parquet",
+        "earnings_calendar_path": ".intermediate/earnings_calendar.parquet",
         "output_dir":       "output",
         "benchmark":        "SPY",
         "breadth_tickers":  _breadth_tickers,

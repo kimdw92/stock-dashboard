@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 import re
 import urllib.request
@@ -2146,3 +2147,183 @@ def calculate_market_caps_from_ohlcv(close_df: pd.DataFrame, shares_series: pd.S
     
     print(f"  [MarketCap] 연산 완료: {market_caps.notna().sum():,}개 종목 시총 확보")
     return market_caps
+
+
+def _parse_nasdaq_number(val: object) -> float:
+    """NASDAQ 실적 API의 숫자 문자열('$1.21', '($0.17)', '5.22', 'N/A')을 float으로 변환."""
+    if val is None:
+        return np.nan
+    s = str(val).strip()
+    if not s or s.upper() in {"N/A", "NA", "NONE", "-", "--", "NAN"}:
+        return np.nan
+    negative = False
+    if s.startswith("(") and s.endswith(")"):
+        negative = True
+        s = s[1:-1].strip()
+    s = s.replace("$", "").replace(",", "").replace("%", "").strip()
+    try:
+        num = float(s)
+        return -num if negative else num
+    except ValueError:
+        return np.nan
+
+
+def fetch_earnings_calendar(
+    lookback_days: int = 120,
+    refresh_recent_days: int = 7,
+) -> pd.DataFrame:
+    """
+    NASDAQ Earnings Calendar API에서 최근 실적 발표 일정을 증분 수집합니다.
+
+    날짜별 1회 요청으로 해당 일자의 미국 전 종목 실적 발표 정보를 JSON으로 받아오므로
+    종목별 요청 없이 레이트리밋 안전 범위 내에서 전체 유니버스를 커버합니다.
+    결과는 `.cache/earnings_calendar_cache.parquet`에 누적 캐싱됩니다.
+
+    Returns:
+        DataFrame with columns:
+        [ticker, earnings_date, report_time, eps, eps_forecast,
+         eps_surprise_pct, fiscal_quarter, no_of_ests]
+    """
+    cache_path = _cache_path("earnings_calendar_cache.parquet")
+    meta_path = _cache_path("earnings_calendar_cache.meta.json")
+    cols = [
+        "ticker", "earnings_date", "report_time", "eps",
+        "eps_forecast", "eps_surprise_pct", "fiscal_quarter", "no_of_ests",
+    ]
+
+    et_today = pd.Timestamp.now(tz=ZoneInfo("America/New_York")).tz_localize(None).normalize()
+    start_date = (et_today - pd.Timedelta(days=lookback_days)).normalize()
+    end_date = et_today
+
+    cached_df = pd.DataFrame(columns=cols)
+    fetched_dates_set: set[str] = set()
+    if cache_path.exists():
+        try:
+            cached_df = pd.read_parquet(cache_path)
+            if not cached_df.empty:
+                cached_df["earnings_date"] = pd.to_datetime(cached_df["earnings_date"]).dt.normalize()
+        except Exception as exc:
+            print(f"  [Warning] 실적 캘린더 캐시 로드 실패, 새로 수집합니다: {exc}")
+            cached_df = pd.DataFrame(columns=cols)
+
+    meta = _read_json(meta_path) or {}
+    if isinstance(meta.get("fetched_dates"), list):
+        fetched_dates_set = set(str(d) for d in meta["fetched_dates"])
+
+    # 평일만 수집 대상 생성 (주말은 장 휴장)
+    all_weekdays = [
+        d.normalize()
+        for d in pd.date_range(start=start_date, end=end_date, freq="D")
+        if d.weekday() < 5
+    ]
+
+    recent_cutoff = (end_date - pd.Timedelta(days=refresh_recent_days)).normalize()
+    target_dates = [
+        d for d in all_weekdays
+        if d >= recent_cutoff or d.strftime("%Y-%m-%d") not in fetched_dates_set
+    ]
+
+    if not target_dates:
+        print(f"  [Earnings] 갱신 대상 날짜 없음 → 캐시 사용 ({len(cached_df):,}건)")
+    else:
+        print(f"  [Earnings] NASDAQ 실적 캘린더 수집: {len(target_dates)}거래일 요청 "
+              f"({target_dates[0].strftime('%Y-%m-%d')} ~ {target_dates[-1].strftime('%Y-%m-%d')})")
+
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.nasdaq.com",
+            "Referer": "https://www.nasdaq.com/",
+        })
+
+        new_rows: list[dict] = []
+        succeeded_dates: set[str] = set()
+        failed_count = 0
+
+        for idx, dt in enumerate(target_dates):
+            d_str = dt.strftime("%Y-%m-%d")
+            url = f"https://api.nasdaq.com/api/calendar/earnings?date={d_str}"
+            ok = False
+            for attempt in range(3):
+                try:
+                    resp = session.get(url, timeout=(5, 10))
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        rows = ((payload.get("data") or {}).get("rows")) or []
+                        for r in rows:
+                            sym_raw = str(r.get("symbol") or "").strip().upper()
+                            if not sym_raw:
+                                continue
+                            ticker = normalize_ticker(sym_raw.replace("/", "-"))
+                            new_rows.append({
+                                "ticker": ticker,
+                                "earnings_date": dt,
+                                "report_time": str(r.get("time") or "").strip(),
+                                "eps": _parse_nasdaq_number(r.get("eps")),
+                                "eps_forecast": _parse_nasdaq_number(r.get("epsForecast")),
+                                "eps_surprise_pct": _parse_nasdaq_number(r.get("surprise")),
+                                "fiscal_quarter": str(r.get("fiscalQuarterEnding") or "").strip(),
+                                "no_of_ests": _parse_nasdaq_number(r.get("noOfEsts")),
+                            })
+                        succeeded_dates.add(d_str)
+                        ok = True
+                        break
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    break
+                except Exception as exc:
+                    if attempt == 2:
+                        print(f"  [Earnings] {d_str} 요청 오류: {exc}", flush=True)
+                    time.sleep(1.0 * (attempt + 1))
+
+            if not ok:
+                failed_count += 1
+            if (idx + 1) % 20 == 0 or idx + 1 == len(target_dates):
+                print(f"  [Earnings] 진행 {idx + 1}/{len(target_dates)}일 "
+                      f"(누적 {len(new_rows):,}건)", flush=True)
+            if idx + 1 < len(target_dates):
+                time.sleep(random.uniform(0.10, 0.18))
+
+        if failed_count:
+            print(f"  [Warning] 실적 캘린더 수집 실패 날짜: {failed_count}일 (기존 캐시 보존)")
+
+        if succeeded_dates:
+            fetched_dates_set.update(succeeded_dates)
+            # 성공한 날짜만 교체하고, 실패한 날짜의 기존 캐시는 유지
+            succ_ts = {pd.Timestamp(d) for d in succeeded_dates}
+            if not cached_df.empty:
+                cached_df = cached_df[~cached_df["earnings_date"].isin(succ_ts)]
+            if new_rows:
+                new_df = pd.DataFrame(new_rows, columns=cols)
+                cached_df = pd.concat([cached_df, new_df], ignore_index=True)
+
+            if not cached_df.empty:
+                cached_df["earnings_date"] = pd.to_datetime(cached_df["earnings_date"]).dt.normalize()
+                # 최근 lookback_days + 60일 이내 데이터만 유지해 캐시 비대화 방지
+                prune_before = (end_date - pd.Timedelta(days=lookback_days + 60)).normalize()
+                cached_df = cached_df[cached_df["earnings_date"] >= prune_before]
+                cached_df = (
+                    cached_df.sort_values(["earnings_date", "ticker"])
+                    .drop_duplicates(subset=["ticker", "earnings_date"], keep="last")
+                    .reset_index(drop=True)
+                )
+                cached_df.to_parquet(cache_path, index=False)
+
+            prune_str = (end_date - pd.Timedelta(days=lookback_days + 60)).strftime("%Y-%m-%d")
+            kept_dates = sorted(d for d in fetched_dates_set if d >= prune_str)
+            _write_json_atomic(meta_path, {"fetched_dates": kept_dates}, "EarningsMeta")
+            print(f"  [Earnings] 마스터 캐시 저장 완료 -> {cache_path} ({len(cached_df):,}건)")
+
+    if cached_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    out = cached_df[
+        (cached_df["earnings_date"] >= start_date) & (cached_df["earnings_date"] <= end_date)
+    ].copy()
+    return out.sort_values(["earnings_date", "ticker"]).reset_index(drop=True)
+

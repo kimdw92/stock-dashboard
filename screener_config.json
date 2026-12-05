@@ -4,6 +4,7 @@
   "screener_1m_rs_pct_min": 70,
   "screener_rs_pct_filter_mode": "AND",
   "screener_slope_chk": false,
+  "screener_eps_positive_only": true,
   "screener_phase_filter": [
     "강세"
   ],
@@ -16,9 +17,21 @@
   "screener_etf_only": false,
   "screener_price_min": 10.0,
   "screener_adv_min": 100.0,
+  "screener_avg_vol_min": 500.0,
   "screener_mktcap_min": 2.0,
   "screener_atr_pct_min": 3.0,
   "screener_atr_multiple_max": 5.0,
   "screener_ind_rank_max": 40,
-  "screener_sort_by": "3개월 RS 백분위 (중기)"
+  "screener_sort_by": "3개월 RS 백분위 (중기)",
+  "egap_min_gap_pct": 5.0,
+  "egap_max_days_ago": 63,
+  "egap_min_vol_ratio": 1.5,
+  "egap_intact_only": true,
+  "egap_eps_filter": "전체",
+  "egap_rs_pct_min": 0,
+  "egap_price_min": 10.0,
+  "egap_adv_min": 50.0,
+  "egap_mktcap_min": 2.0,
+  "egap_atr_mult_max": 0.0,
+  "egap_sort_by": "진성 갭 % 높은순"
 }
